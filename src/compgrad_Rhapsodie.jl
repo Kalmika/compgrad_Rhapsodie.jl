@@ -20,6 +20,7 @@ export
     comp_joint_evaluation,
     init_rhapsodie_leakage,
     init_sphere_leakage,
+    sphere_disk_theta,
     comp_grad_speckle_scalar_leakage,
     comp_grad_disk_scalar_leakage,
     PolarimetricMap,
@@ -233,6 +234,43 @@ function bin_slices(A::AbstractArray{T,3}, b::Int; reduce::Symbol = :sum) where 
     return out
 end
 
+# b×b binning of a 2D map (PSF); remainder cropped at axis end, kept indices unchanged.
+function bin_map(A::AbstractMatrix{T}, b::Int; reduce::Symbol = :sum) where {T}
+    b == 1 && return A
+    h, w = size(A)
+    hb, wb = h - h % b, w - w % b
+    return bin_slices(reshape(collect(A[1:hb, 1:wb]), hb, wb, 1), b; reduce = reduce)[:, :, 1]
+end
+
+# Native -> binned 1-based position (binned pixel j centred at b*j-(b-1)/2).
+# Positions only; shifts (dithering, epsilon) are just divided by b.
+bin_coord(c::Real, b::Int) = (c + (b - 1) / 2) / b
+
+# Disk polarization angle map, object grid of init_sphere_leakage, star-centred.
+# theta_sign = -1: mirrored chirality in SPHERE coeff files (HD109562, AB Aur, RY Lup).
+# theta_offset in rad (AB Aur: deg2rad(-48)).
+function sphere_disk_theta(data_folder::String; downsample::Int = 1,
+                           theta_sign::Int = -1, theta_offset::Float64 = 0.0)
+    meta = read_sphere_parameters(data_folder * "/Parameters.txt")
+    @assert meta.dim_y % downsample == 0 "dim_y=$(meta.dim_y) not divisible by downsample=$downsample"
+    center = (bin_coord(meta.center[1], downsample), bin_coord(meta.center[2], downsample))
+    return sphere_disk_theta(meta.dim_y ÷ downsample, center;
+                             theta_sign = theta_sign, theta_offset = theta_offset)
+end
+
+# Same, explicit (n, n) grid and 1-based (row, col) centre.
+function sphere_disk_theta(n::Int, center::NTuple{2,Float64};
+                           theta_sign::Int = -1, theta_offset::Float64 = 0.0)
+    @assert abs(theta_sign) == 1 "theta_sign must be +1 or -1"
+    θ = zeros(Float64, n, n)
+    for j in 1:n, i in 1:n
+        φ = atan(j - center[2], i - center[1])
+        θ0 = 0.5 * atan(-sin(2φ), -cos(2φ))  # = Python make_theta (DDiT)
+        θ[i, j] = theta_sign * θ0 + theta_offset
+    end
+    return θ
+end
+
 # `angle_sign` : signe de la rotation de champ. Le fichier donne un angle en degres ;
 #   read_sphere_parameters le convertit en radians mais n'applique aucun signe, parce que
 #   le signe ne se deduit pas du code existant. Rhapsodie.jl utilisait deg2rad(-par[7]),
@@ -256,8 +294,10 @@ function init_sphere_leakage(data_folder::String;
     dither_both_channels::Bool = true,
     data_file::String = "DATA_processed_coro.fits",
     weight_file::String = "WEIGHT_processed_coro.fits",
+    leakage::String = "temporal_mean",
     verbose::Bool = true
 )
+    @assert leakage in ("temporal_mean", "psf") "leakage must be \"temporal_mean\" or \"psf\""
     @assert downsample >= 1 "downsample must be >= 1"
     @assert abs(angle_sign) == 1 "angle_sign must be +1 or -1"
     # --- 1. Métadonnées SPHERE ---
@@ -270,7 +310,7 @@ function init_sphere_leakage(data_folder::String;
     #     pour rester cohérent avec le modèle direct (objet == moitié-données).
     @assert meta.dim_y % downsample == 0 "dim_y=$(meta.dim_y) not divisible by downsample=$downsample"
     dim_y     = meta.dim_y ÷ downsample
-    center    = (meta.center[1] / downsample, meta.center[2] / downsample)
+    center    = (bin_coord(meta.center[1], downsample), bin_coord(meta.center[2], downsample))
     eps_right = apply_epsilon ?
         (meta.epsilon_right[1] / downsample, meta.epsilon_right[2] / downsample) : (0., 0.)
     if downsample != 1
@@ -326,7 +366,13 @@ function init_sphere_leakage(data_folder::String;
     psf        = readfits(path_psf)
     # PSF files may stack two camera kernels vertically — take first half if taller than wide
     psf_kernel = size(psf, 1) > size(psf, 2) ? (psf[1:end÷2, :]') : (psf')
-    blur       = set_fft_operator(object_params, psf_kernel, psf_center[1:2])[1]
+    psf_c      = Float64.(psf_center[1:2])
+    if downsample != 1
+        # set_fft_operator only translates the PSF: bin it here, else 2× too wide
+        psf_kernel = bin_map(psf_kernel, downsample; reduce = :sum)
+        psf_c      = bin_coord.(psf_c, downsample)
+    end
+    blur       = set_fft_operator(object_params, psf_kernel, psf_c)[1]
 
     # --- 7. Field transforms (rotation ADI + dithering + cross-talk) ---
     ker          = CatmullRomSpline(Float64, Flat)
@@ -363,18 +409,30 @@ function init_sphere_leakage(data_folder::String;
     Dstar = Dataset(data, noise_model, H_noblur)
 
     # --- 11. Terme de fuite — PSF étoile centrée dans le plan objet ---
-    raw_star = readfits(path_star_psf)
-    star_I   = ndims(raw_star) == 3 ? raw_star[:, :, 1] : raw_star
-    if size(star_I) != object_size
-        padded = zeros(Float64, object_size...)
-        h_psf, w_psf = size(star_I)
-        r0 = div(object_size[1] - h_psf, 2) + 1
-        c0 = div(object_size[2] - w_psf, 2) + 1
-        padded[r0:r0+h_psf-1, c0:c0+w_psf-1] = star_I
-        star_I = padded
+    if leakage == "psf" || isfile(path_star_psf)
+        raw_star = readfits(path_star_psf)
+        star_I   = ndims(raw_star) == 3 ? raw_star[:, :, 1] : raw_star
+        # :sum keeps flux, as for `data`
+        star_I   = bin_map(star_I, downsample; reduce = :sum)
+        if size(star_I) != object_size
+            padded = zeros(Float64, object_size...)
+            h_psf, w_psf = size(star_I)
+            r0 = div(object_size[1] - h_psf, 2) + 1
+            c0 = div(object_size[2] - w_psf, 2) + 1
+            padded[r0:r0+h_psf-1, c0:c0+w_psf-1] = star_I
+            star_I = padded
+        end
+    else
+        # no star PSF file (AB Aur, RY Lup): 3rd output left at zero
+        star_I = zeros(Float64, object_size...)
     end
     S_star    = PolarimetricMap("intensities", star_I, zero(star_I), zero(star_I))
-    AS_noblur = H_noblur * S_star
+    if leakage == "psf"
+        AS_noblur = H_noblur * S_star
+    else
+        # fixed stellar halo on the detector: temporal mean of the binned data
+        AS_noblur = repeat(sum(Float64.(data); dims = 3) ./ n_frames, 1, 1, n_frames)
+    end
     nAS       = sum(weights .* abs2.(AS_noblur))
 
     return D, Dstar, S_star.I, AS_noblur, nAS
