@@ -2,7 +2,7 @@ module compgrad_Rhapsodie
 
 using RhapsodieDirect
 using DelimitedFiles
-using EasyFITS
+using AstroFITS
 using InterpolationKernels
 using HDF5
 using LinearAlgebra
@@ -61,7 +61,7 @@ function get_polar_params()
     return set_default_polarisation_coefficients(indices)
 end
 
-function apply_direct_model(input_array::AbstractArray{T,3}, julia_direct_model::DirectModel{T}) where {T<:AbstractFloat}
+function apply_direct_model(input_array::AbstractArray{T,3}, julia_direct_model::LinearDirectModel{T}) where {T<:AbstractFloat}
     S = PolarimetricMap("intensities", input_array[1, :, :] - input_array[2, :, :], input_array[2, :, :], input_array[3, :, :])
     return julia_direct_model * S
 end
@@ -156,18 +156,18 @@ function init_rhapsodie_leakage(;alpha = 1e-2, write_files=false, data_folder = 
    
     psf_center = readdlm(data_folder*"/PSF_centers_Airy.txt");
     psf = readfits(data_folder*"/PSF_parametered_Airy.fits");
-    blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2])[1];
+    blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1];
 
     # H = Modèle COMPLET (A), avec flou. Pour la simulation et les gradients.
-    H = DirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms, blur)
+    H = LinearDirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms, blur)
     
     # H_noblur = Modèle SANS flou (A'). Pour le terme de fuite et nAS.
-    H_noblur = DirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms)
+    H_noblur = LinearDirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms)
 
     # --- 3. Simulation des données observées ---
     BadPixMap = Float64.(rand(0.0:1e-16:1.0, data_params.size) .> pcent_dead_pixel); #TODO modif
-    # data, weight = data_simulator_dual_component_bis(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur);
-    data, weights = data_simulator_dual_component_bis(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur, noise_model=noise_model);
+    # data, weight = data_simulator_dual_component(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur);
+    data, weights = data_simulator_dual_component(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur, noise_model=noise_model);
     
     # Update weights only for diagonal or diagonal+correlated noise models
     if isa(noise_model, DiagonalNoise) || isa(noise_model, DiagonalAndCorrelatedNoise)
@@ -372,7 +372,7 @@ function init_sphere_leakage(data_folder::String;
         psf_kernel = bin_map(psf_kernel, downsample; reduce = :sum)
         psf_c      = bin_coord.(psf_c, downsample)
     end
-    blur       = set_fft_operator(object_params, psf_kernel, psf_c)[1]
+    blur       = set_fft_operator(object_params, psf_kernel, psf_c; pad_size=0)[1]
 
     # --- 7. Field transforms (rotation ADI + dithering + cross-talk) ---
     ker          = CatmullRomSpline(Float64, Flat)
@@ -394,8 +394,8 @@ function init_sphere_leakage(data_folder::String;
     field_transforms = load_field_transforms(object_params, data_params, field_params)
 
     # --- 8. Modèles directs ---
-    H        = DirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms, blur)
-    H_noblur = DirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms)
+    H        = LinearDirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms, blur)
+    H_noblur = LinearDirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms)
 
     # --- 9. Modèle de bruit (poids pré-calculés depuis WEIGHT_processed_coro.fits) ---
     verbose && println("-> noise_model_str: ", noise_model_str)
@@ -490,11 +490,11 @@ function init_rhapsodie2(;alpha = 1e-2, write_files=false, data_folder = "defaul
    
     psf_center=readdlm(data_folder*"/PSF_centers_Airy.txt");
     psf=readfits(data_folder*"/PSF_parametered_Airy.fits");
-    blur=set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2])[1];
+    blur=set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1];
 
     # Le modèle H ici inclut le flou. Il sera utilisé pour générer les données
     # et pour les calculs de gradient via l'objet D.
-    H = DirectModel(size(S), (128,256,4),S.parameter_type,field_transforms,blur)
+    H = LinearDirectModel(size(S), (128,256,4),S.parameter_type,field_transforms,blur)
     BadPixMap=Float64.(rand(0.0:1e-16:1.0,data_params.size).< 0.9);
 
     # compute measurements
@@ -514,7 +514,7 @@ function init_rhapsodie2(;alpha = 1e-2, write_files=false, data_folder = "defaul
     # temporaire en omettant l'argument `blur`.
     # Il utilisera `LazyAlgebra.Id` par défaut pour la convolution.
     println("Création d'un modèle temporaire sans flou pour le calcul de nAS...")
-    H_noblur = DirectModel(size(S), (128,256,4), S.parameter_type, field_transforms)
+    H_noblur = LinearDirectModel(size(S), (128,256,4), S.parameter_type, field_transforms)
 
     # Calcul de A*S (sans flou)
     AS_noblur = H_noblur * STAR_p
@@ -588,9 +588,9 @@ function init_rhapsodie(;alpha = 1.0, write_files=false, path_disk = "default")
    
     psf_center=readdlm(path*"/PSF_centers_Airy.txt");
     psf=readfits(path*"/PSF_parametered_Airy.fits");
-    blur=set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2])[1];
+    blur=set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1];
 
-    H = DirectModel(size(S), (128,256,4),S.parameter_type,field_transforms,blur)
+    H = LinearDirectModel(size(S), (128,256,4),S.parameter_type,field_transforms,blur)
     BadPixMap=Float64.(rand(0.0:1e-16:1.0,data_params.size).< 0.9);
     # BadPixMap=ones(data_params.size)
 
@@ -967,13 +967,13 @@ function comp_grad_scalar_leakage_alpha_star(x::AbstractArray{T,3}, alpha_s::T, 
    
     psf_center = readdlm(data_folder*"/PSF_centers_Airy.txt");
     psf = readfits(data_folder*"/PSF_parametered_Airy.fits");
-    blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2])[1];
+    blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1];
 
     # H = Modèle COMPLET (A), avec flou. Pour la simulation et les gradients.
-    H = DirectModel(size(S_total), (128,256,4), S_total.parameter_type, field_transforms, blur)
+    H = LinearDirectModel(size(S_total), (128,256,4), S_total.parameter_type, field_transforms, blur)
     
     # H_noblur = Modèle SANS flou (A'). Pour le terme de fuite et nAS.
-    H_noblur = DirectModel(size(S_total), (128,256,4), S_total.parameter_type, field_transforms)
+    H_noblur = LinearDirectModel(size(S_total), (128,256,4), S_total.parameter_type, field_transforms)
 
     # --- 3. Simulation des données observées ---
     println("Simulation des données observées...")

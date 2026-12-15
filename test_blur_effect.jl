@@ -11,7 +11,7 @@ Pkg.activate(".")
 using RhapsodieDirect
 import RhapsodieDirect: default_kernel
 using InterpolationKernels
-using EasyFITS
+using AstroFITS
 using DelimitedFiles
 using Plots
 using Images
@@ -67,18 +67,18 @@ field_transforms = load_field_transforms(object_params, data_params, field_param
 
 psf_center = readdlm("/home/qvillegas/WORK/Fork/compgrad_Rhapsodie.jl/data/PSF_centers_Airy.txt");
 psf = readfits("/home/qvillegas/WORK/Fork/compgrad_Rhapsodie.jl/data/PSF_parametered_Airy.fits");
-blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2])[1];
+blur = set_fft_operator(object_params,(psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1];
 
 # H = Modèle COMPLET (A), avec flou. Pour la simulation et les gradients.
-H = DirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms, blur)
+H = LinearDirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms, blur)
 
 # H_noblur = Modèle SANS flou (A'). Pour le terme de fuite et nAS.
-H_noblur = DirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms)
+H_noblur = LinearDirectModel(size(S_disk), (128,256,4), S_disk.parameter_type, field_transforms)
 
 # --- 3. Simulation des données observées ---
 println("Simulation des données observées2...")
 BadPixMap = Float64.(rand(0.0:1e-16:1.0, data_params.size) .< 0.9);
-data, weight = data_simulator_dual_component_bis(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur);
+data, weight = data_simulator_dual_component(BadPixMap, field_transforms, S_disk, S_star; A_disk=blur);
 
 # Le Dataset contient le modèle COMPLET H (A)
 D = Dataset(data, weight, H)
@@ -424,16 +424,16 @@ field_transforms = RhapsodieDirect.load_field_transforms(object_params, data_par
 
 psf_center = readdlm(joinpath(data_folder, "PSF_centers_Airy.txt"))
 psf = readfits(joinpath(data_folder, "PSF_parametered_Airy.fits"))
-blur = RhapsodieDirect.set_fft_operator(object_params, (psf[1:end÷2,:]'), psf_center[1:2])[1]
+blur = RhapsodieDirect.set_fft_operator(object_params, (psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1]
 
-H = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms, blur)
-H_noblur = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms)
+H = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms, blur)
+H_noblur = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms)
 
 # --- Modèles avec transformations identité ---
 println("Construction des modèles avec transformations identité...")
 # field_transforms_identity = load_identity_field_transforms(object_params, data_params)
-# H_identity = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms_identity, blur)
-# H_identity_noblur = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms_identity)
+# H_identity = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms_identity, blur)
+# H_identity_noblur = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms_identity)
 
 # --- 4. Application des modèles et reconstruction des cartes de Stokes ---
 println("Application des modèles et reconstruction des cartes de Stokes...")

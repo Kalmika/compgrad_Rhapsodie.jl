@@ -11,7 +11,7 @@ Pkg.activate(".")
 using RhapsodieDirect
 import RhapsodieDirect: default_kernel
 using InterpolationKernels
-using EasyFITS
+using AstroFITS
 using DelimitedFiles
 using Plots
 using Images
@@ -62,10 +62,10 @@ field_transforms = RhapsodieDirect.load_field_transforms(object_params, data_par
 
 psf_center = readdlm(joinpath(data_folder, "PSF_centers_Airy.txt"))
 psf = readfits(joinpath(data_folder, "PSF_parametered_Airy.fits"))
-blur = RhapsodieDirect.set_fft_operator(object_params, (psf[1:end÷2,:]'), psf_center[1:2])[1]
+blur = RhapsodieDirect.set_fft_operator(object_params, (psf[1:end÷2,:]'), psf_center[1:2]; pad_size=0)[1]
 
-H = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms, blur)
-H_noblur = RhapsodieDirect.DirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms)
+H = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms, blur)
+H_noblur = RhapsodieDirect.LinearDirectModel(size(test_object), (128, 256, 4), test_object.parameter_type, field_transforms)
 
 # --- 4. Application des modèles ---
 println("Application des modèles...")
