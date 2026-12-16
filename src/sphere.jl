@@ -180,13 +180,24 @@ function sphere_disk_theta(n::Int, center::NTuple{2,Float64};
     return θ
 end
 
+# PSF file suffix; "parametered" falls back to the only PSF_parametered_*.fits of the folder
+function sphere_psf_suffix(data_folder::String, psf_type::String)
+    psf_type == "parametered" || return "_$(psf_type)"
+    isfile(data_folder * "/PSF_parametered.fits") && return ""
+    found = filter(f -> startswith(f, "PSF_parametered_") && endswith(f, ".fits"), readdir(data_folder))
+    length(found) == 1 || error("psf_type=\"parametered\": no PSF_parametered.fits and $(length(found)) " *
+                                "PSF_parametered_*.fits in $data_folder $found, set psf_type")
+    return "_" * chopsuffix(chopprefix(found[1], "PSF_parametered_"), ".fits")
+end
+
 """
     init_sphere_leakage(data_folder; kwargs...)
 
 Datasets of a real SPHERE/IRDIS observation, read from the files of `data_folder`.
 
 # Keyword Arguments
-- `psf_type`, `psf_star_type`: PSF files used for the blur and for the star
+- `psf_type`, `psf_star_type`: PSF files used for the blur and for the star; `psf_type="parametered"`
+  reads PSF_parametered.fits, else the only PSF_parametered_*.fits of the folder
 - `noise_model_str`, `corr_amplitude`, `corr_filter_size`: noise model, see `string_to_noise_model`
 - `downsample`: b×b binning of data, weights, PSF and geometry
 - `angle_sign`: sign of the field rotation (file angles are unsigned); with the right sign the
@@ -274,7 +285,7 @@ function init_sphere_leakage(data_folder::String;
                      Float64(dithering[(i-1) ÷ dither_block + 1, 1]))
 
     # 6. PSF: blur (instrument) and star (leakage term)
-    psf_file_suffix = psf_type == "parametered" ? "" : "_$(psf_type)"
+    psf_file_suffix = sphere_psf_suffix(data_folder, psf_type)
     path_psf         = data_folder * "/PSF_parametered$(psf_file_suffix).fits"
     path_psf_centers = data_folder * "/PSF_centers$(psf_file_suffix).txt"
     path_star_psf    = data_folder * "/PSF_$(psf_star_type).fits"
