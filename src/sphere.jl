@@ -191,6 +191,7 @@ Datasets of a real SPHERE/IRDIS observation, read from the files of `data_folder
 - `downsample`: b×b binning of data, weights, PSF and geometry
 - `angle_sign`: sign of the field rotation (file angles are unsigned); with the right sign the
   derotated disk stays fixed from frame to frame, with the wrong one it turns twice as fast
+- `true_north_deg`: SPHERE true north correction added to every signed angle (0 to disable)
 - `apply_epsilon`: shift the right channel by the file offset
 - `dither_both_channels`: apply the dithering to the right channel too (zero dithering on HD109562 and AB Aur)
 - `data_file`, `weight_file`: FITS files of the data and of the weights
@@ -208,6 +209,7 @@ function init_sphere_leakage(data_folder::String;
     corr_filter_size::Float64 = 1.5,
     downsample::Int = 1,
     angle_sign::Int = -1,
+    true_north_deg::Float64 = -1.75,
     apply_epsilon::Bool = true,
     dither_both_channels::Bool = true,
     data_file::String = "DATA_processed_coro.fits",
@@ -263,12 +265,13 @@ function init_sphere_leakage(data_folder::String;
         data_folder * "/instruments_values_with_crosstalk.txt"; ndit=ndit)
     # coeffs_matrix: (n_frames × 6) = [I₁, Q₁, U₁, I₂, Q₂, U₂]
 
-    # 5. Dithering
+    # 5. Dithering: one row per block of n_frames ÷ n_dither frames, read as (col2, col1)
     dithering = readdlm(data_folder * "/Ditering.txt")
     n_dither  = size(dithering, 1)
-    dither_for(i) = n_dither == 1 ?
-        (Float64(dithering[1, 2]), Float64(dithering[1, 1])) :
-        (Float64(dithering[i, 2]), Float64(dithering[i, 1]))
+    @assert n_frames % n_dither == 0 "n_frames=$n_frames not divisible by $n_dither dithering rows"
+    dither_block = n_frames ÷ n_dither
+    dither_for(i) = (Float64(dithering[(i-1) ÷ dither_block + 1, 2]),
+                     Float64(dithering[(i-1) ÷ dither_block + 1, 1]))
 
     # 6. PSF: blur (instrument) and star (leakage term)
     psf_file_suffix = psf_type == "parametered" ? "" : "_$(psf_type)"
@@ -294,14 +297,14 @@ function init_sphere_leakage(data_folder::String;
     ker          = CatmullRomSpline(Float64, Flat)
     field_params = FieldTransformParameters[]
     @assert length(meta.rot_angles) >= n_frames "only $(length(meta.rot_angles)) angles for $n_frames frames"
-    verbose && println("  angle_sign=$angle_sign, epsilon_right=$eps_right (row, col)")
+    verbose && println("  angle_sign=$angle_sign, true_north_deg=$true_north_deg, epsilon_right=$eps_right (row, col)")
     for i in 1:n_frames
         dy, dx = dither_for(i) ./ downsample
         trans_right = dither_both_channels ?
             (dy + eps_right[1], dx + eps_right[2]) : eps_right
         push!(field_params, FieldTransformParameters(
             ker,
-            angle_sign * meta.rot_angles[i],                                   # field rotation (rad)
+            angle_sign * meta.rot_angles[i] + deg2rad(true_north_deg),        # field rotation (rad)
             (dy, dx),                                                          # dithering
             trans_right,                                                       # dithering + right-channel offset
             (coeffs_matrix[i,1], coeffs_matrix[i,2], coeffs_matrix[i,3]),    # (I, Q, U) left camera
