@@ -52,4 +52,33 @@ end
         @test ga ≈ g rtol = 1e-6
         @test cf ≈ c rtol = 1e-8
     end
+
+    # Object window on real SPHERE data, skipped without the PDS70 folder
+    pds70 = "/scratch/qvillegas/astro_data/PDS70"
+    isdir(pds70) && @testset "object_size window = zero-padded full model" begin
+        kw = (downsample = 2, noise_model_str = "diagonal", verbose = false)
+        N, n = 150, 128
+        D, Dstar, star = init_sphere_leakage(pds70; kw...)
+        Dw, Dstarw, star_w = init_sphere_leakage(pds70; object_size = n, kw...)
+        @test object_window(D.direct_model) === nothing
+        o, full = object_window(Dw.direct_model)
+        @test o == (12, 12) && full == (N, N)
+        r_, c_ = o[1]+1:o[1]+n, o[2]+1:o[2]+n
+        @test star_w == star[r_, c_]
+        θ = sphere_disk_theta(pds70; downsample = 2, object_size = n)
+        @test θ ≈ sphere_disk_theta(pds70; downsample = 2)[r_, c_] atol = 1e-12
+        @test_throws ErrorException init_sphere_leakage(pds70; object_size = N + 1, kw...)
+        x = random_disk(n); x[3, :, :] .= θ
+        xpad = zeros(3, N, N); xpad[:, r_, c_] .= x
+        r = randn(size(D.data))
+        for (Hw, Hf) in ((Dw.direct_model, D.direct_model), (Dstarw.direct_model, Dstar.direct_model))
+            # direct = full model on the zero-padded object, adjoint = window of the full adjoint
+            @test apply_direct_model(x, Hw) == apply_direct_model(xpad, Hf)
+            gw, gf = Hw' * r, Hf' * r
+            @test gw.I == gf.I[r_, c_] && gw.Q == gf.Q[r_, c_] && gw.U == gf.U[r_, c_]
+            # dot test on the Stokes maps
+            S = PolarimetricMap("intensities", x[1, :, :] - x[2, :, :], x[2, :, :], x[3, :, :])
+            @test dot(Hw * S, r) ≈ dot(S.I, gw.I) + dot(S.Q, gw.Q) + dot(S.U, gw.U) rtol = 1e-10
+        end
+    end
 end

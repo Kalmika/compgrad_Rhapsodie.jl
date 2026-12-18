@@ -7,12 +7,15 @@ using AstroFITS
 using InterpolationKernels
 using HDF5
 using LinearAlgebra
+using RhapsodieDirect: LazyAlgebra
+import RhapsodieDirect: apply!, vcreate
 
 export
     # simulated data
     init_rhapsodie_leakage, string_to_noise_model,
     # SPHERE data
     init_sphere_leakage, sphere_disk_theta,
+    CroppedDirectModel, object_window,
     SphereMetadata, read_sphere_parameters,
     read_matrix_file, expand_ndit, read_crosstalk_coefficients,
     # gradients
@@ -23,6 +26,7 @@ export
     comp_grad_disk_scalar_leakage
 
 include("simulated.jl")
+include("cropped.jl")
 include("sphere.jl")
 include("gradients.jl")
 include("legacy.jl")

@@ -1,7 +1,7 @@
 # Data term: chi2 and gradient in (Iu, Ip) for a fixed θ; x is (3, H, W) from Python or (H, W, 3)
 
 # x (3, H, W) = (Iu, Ip, θ) -> A x
-function apply_direct_model(input_array::AbstractArray{T,3}, julia_direct_model::LinearDirectModel{T}) where {T<:AbstractFloat}
+function apply_direct_model(input_array::AbstractArray{T,3}, julia_direct_model::DirectModel) where {T<:AbstractFloat}
     S = PolarimetricMap("intensities", input_array[1, :, :] - input_array[2, :, :], input_array[2, :, :], input_array[3, :, :])
     return julia_direct_model * S
 end

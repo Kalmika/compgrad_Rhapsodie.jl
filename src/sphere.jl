@@ -159,11 +159,15 @@ bin_coord(c::Real, b::Int) = (c + (b - 1) / 2) / b
 # theta_sign = -1: mirrored chirality in SPHERE coeff files (HD109562, AB Aur, RY Lup).
 # theta_offset in rad (AB Aur: deg2rad(-48)).
 function sphere_disk_theta(data_folder::String; downsample::Int = 1,
+                           object_size::Union{Int,Nothing} = nothing,
                            theta_sign::Int = -1, theta_offset::Float64 = 0.0)
     meta = read_sphere_parameters(data_folder * "/Parameters.txt")
     @assert meta.dim_y % downsample == 0 "dim_y=$(meta.dim_y) not divisible by downsample=$downsample"
     center = (bin_coord(meta.center[1], downsample), bin_coord(meta.center[2], downsample))
-    return sphere_disk_theta(meta.dim_y ÷ downsample, center;
+    N = meta.dim_y ÷ downsample
+    n = something(object_size, N)
+    o = n == N ? (0, 0) : window_offset(N, n, center)  # same window as init_sphere_leakage
+    return sphere_disk_theta(n, center .- o;
                              theta_sign = theta_sign, theta_offset = theta_offset)
 end
 
@@ -200,12 +204,15 @@ Datasets of a real SPHERE/IRDIS observation, read from the files of `data_folder
   reads PSF_parametered.fits, else the only PSF_parametered_*.fits of the folder
 - `noise_model_str`, `corr_amplitude`, `corr_filter_size`: noise model, see `string_to_noise_model`
 - `downsample`: b×b binning of data, weights, PSF and geometry
+- `object_size`: n×n object window on the binned grid, star closest to n/2 (nothing: full grid);
+  the object is zero outside the window, the data are unchanged
 - `angle_sign`: sign of the field rotation (file angles are unsigned); with the right sign the
   derotated disk stays fixed from frame to frame, with the wrong one it turns twice as fast
 - `true_north_deg`: SPHERE true north correction added to every signed angle (0 to disable)
 - `apply_epsilon`: shift the right channel by the file offset
 - `dither_both_channels`: apply the dithering to the right channel too (zero dithering on HD109562 and AB Aur)
 - `data_file`, `weight_file`: FITS files of the data and of the weights
+- `drop_empty_frames`: drop the frames whose native weights are all zero (false keeps every frame)
 - `leakage`: star term, `"temporal_mean"` (mean of the data over frames) or `"psf"` (star PSF through A')
 
 # Returns
@@ -226,6 +233,8 @@ function init_sphere_leakage(data_folder::String;
     data_file::String = "DATA_processed_coro.fits",
     weight_file::String = "WEIGHT_processed_coro.fits",
     leakage::String = "temporal_mean",
+    drop_empty_frames::Bool = true,
+    object_size::Union{Int,Nothing} = nothing,
     verbose::Bool = true
 )
     @assert leakage in ("temporal_mean", "psf") "leakage must be \"temporal_mean\" or \"psf\""
@@ -247,6 +256,8 @@ function init_sphere_leakage(data_folder::String;
         verbose && println("  downsample=$downsample -> dim_y=$dim_y, center=$center")
     end
 
+    n_obj       = something(object_size, dim_y)
+    obj_offset  = n_obj == dim_y ? nothing : window_offset(dim_y, n_obj, center)
     object_size = (dim_y, dim_y)
     data_size   = (dim_y, 2 * dim_y)
     n_frames    = meta.n_frames
@@ -257,12 +268,20 @@ function init_sphere_leakage(data_folder::String;
     @assert n_frames % (4 * ndit) == 0 "n_frames=$n_frames not divisible by 4*ndit=$(4*ndit)"
     hwp_cycles = n_frames ÷ (4 * ndit)
     object_params = ObjectParameters(object_size, center)
-    data_params   = DatasetParameters(data_size, n_frames, ndit, hwp_cycles, center)
 
     # 3. Data and weights
     verbose && println("Loading data and weights from FITS...")
     data    = permutedims(readfits(data_folder * "/" * data_file),   (2, 1, 3))
     weights = permutedims(readfits(data_folder * "/" * weight_file), (2, 1, 3))
+    # Frames with all-zero native weights are dropped; kept frames keep their original index
+    kept = drop_empty_frames ? [i for i in 1:n_frames if any(!iszero, view(weights, :, :, i))] : collect(1:n_frames)
+    if length(kept) < n_frames
+        println("dropped empty frames: ", setdiff(1:n_frames, kept) .- 1, " (0-based)")
+        data    = data[:, :, kept]
+        weights = weights[:, :, kept]
+    end
+    n_kept      = length(kept)
+    data_params = DatasetParameters(data_size, n_kept, ndit, hwp_cycles, center)
     if downsample != 1
         # data: block sums (flux kept); weights: combined precision 1/Σ(1/w)
         data    = bin_slices(data,    downsample; reduce = :sum)
@@ -309,7 +328,7 @@ function init_sphere_leakage(data_folder::String;
     field_params = FieldTransformParameters[]
     @assert length(meta.rot_angles) >= n_frames "only $(length(meta.rot_angles)) angles for $n_frames frames"
     verbose && println("  angle_sign=$angle_sign, true_north_deg=$true_north_deg, epsilon_right=$eps_right (row, col)")
-    for i in 1:n_frames
+    for i in kept
         dy, dx = dither_for(i) ./ downsample
         trans_right = dither_both_channels ?
             (dy + eps_right[1], dx + eps_right[2]) : eps_right
@@ -324,8 +343,8 @@ function init_sphere_leakage(data_folder::String;
     field_transforms = load_field_transforms(object_params, data_params, field_params)
 
     # 8. Direct models
-    H        = LinearDirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms, blur)
-    H_noblur = LinearDirectModel(object_size, (data_size..., n_frames), "intensities", field_transforms)
+    H        = LinearDirectModel(object_size, (data_size..., n_kept), "intensities", field_transforms, blur)
+    H_noblur = LinearDirectModel(object_size, (data_size..., n_kept), "intensities", field_transforms)
 
     # 9. Noise model (weights from the weight file)
     verbose && println("-> noise_model_str: ", noise_model_str)
@@ -361,9 +380,18 @@ function init_sphere_leakage(data_folder::String;
         AS_noblur = H_noblur * S_star
     else
         # fixed stellar halo on the detector: temporal mean of the binned data
-        AS_noblur = repeat(sum(Float64.(data); dims = 3) ./ n_frames, 1, 1, n_frames)
+        AS_noblur = repeat(sum(Float64.(data); dims = 3) ./ n_kept, 1, 1, n_kept)
     end
     nAS       = sum(weights .* abs2.(AS_noblur))
 
-    return D, Dstar, S_star.I, AS_noblur, nAS
+    # 12. Object window: zero-padded n×n object, star term and data unchanged
+    star_out = S_star.I
+    if obj_offset !== nothing
+        verbose && println("  object_size=$n_obj -> window offset $obj_offset, star at $(center .- obj_offset)")
+        D        = Dataset(data, noise_model, CroppedDirectModel(H, obj_offset, n_obj))
+        Dstar    = Dataset(data, noise_model, CroppedDirectModel(H_noblur, obj_offset, n_obj))
+        star_out = S_star.I[obj_offset[1]+1:obj_offset[1]+n_obj, obj_offset[2]+1:obj_offset[2]+n_obj]
+    end
+
+    return D, Dstar, star_out, AS_noblur, nAS
 end
